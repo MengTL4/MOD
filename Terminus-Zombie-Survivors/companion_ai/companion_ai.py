@@ -553,6 +553,26 @@ class Board:
         self._team_loss = {}
         self._special = None
         self._safe = None
+        # 以下缓存只在这一次规划里有效（期间不移动、不改背包、地形不变）
+        self._reach = {}
+        self._positions = {}
+        self._outcome = {}
+        self._melee = None
+
+    def in_reach(self, weapon, cell, target_cell):
+        """同 in_reach()：打不打得到只取决于攻击方式和距离，按 (方式, 距离, 格子, 目标格) 缓存。"""
+        melee = weapon.atktype == "melee"
+        key = (melee, weapon.reach if melee else weapon.range, cell, target_cell)
+        got = self._reach.get(key)
+        if got is None:
+            got = self._reach[key] = in_reach(weapon, cell, target_cell)
+        return got
+
+    def usable_melee(self):
+        """char 身上能用的近战武器（算武器磨损时看是不是最后一把），整次规划只读一次背包。"""
+        if self._melee is None:
+            self._melee = usable_melee(self.char.items)
+        return self._melee
 
     def attackers(self, cell):
         got = self._attackers.get(cell)
@@ -738,10 +758,8 @@ def attack_ap_cost(char, weapon, zombie, part):
     return 1 + get_attack_ap(char, weapon, zombie, part)
 
 
-def wear_cost(char, weapon, part, acc):
-    """打这一下预计的武器磨损，折算成 HP（照游戏的 degrade_condition_melee，打空不磨损，不含技能减免）。"""
-    if WEAR_COST <= 0 or weapon.atktype != "melee":
-        return 0.0
+def wear_loss(weapon, part):
+    """近战打中 part 一下预计掉的状态（照游戏的 degrade_condition_melee，不含技能减免），不超过剩余状态。"""
     low, high = getattr(weapon, "condition_loss_combat", None) or (0, 0)
     loss = (low + high) / 2 * (1 - (getattr(weapon, "durability", 0) or 0) / 13)
     try:
@@ -749,8 +767,17 @@ def wear_cost(char, weapon, part, acc):
         loss = max(config.get("melee_condition_loss_min", 0), loss) * config.get("condition_loss_mult", {}).get(part, 1)
     except Exception:
         pass
-    spare = any(i is not weapon for i in usable_melee(char.items))
-    return acc * min(loss, getattr(weapon, "condition", 0) or 0) * (WEAR_COST if spare else WEAR_COST_LAST)
+    return min(loss, getattr(weapon, "condition", 0) or 0)
+
+
+def wear_cost(char, weapon, part, acc, usable=None):
+    """打这一下预计的武器磨损，折算成 HP（打空不磨损）。usable：char 身上能用的近战武器（不传就现读背包）。"""
+    if WEAR_COST <= 0 or weapon.atktype != "melee":
+        return 0.0
+    if usable is None:
+        usable = usable_melee(char.items)
+    spare = any(i is not weapon for i in usable)
+    return acc * wear_loss(weapon, part) * (WEAR_COST if spare else WEAR_COST_LAST)
 
 
 def in_reach(weapon, cell, target_cell):
@@ -773,7 +800,13 @@ class Option:
 
 
 def attack_positions(board, weapon, zombie):
-    """[(格子, pathdic)]：走过去还能出手（剩 ≥1 AP）、打得到 zombie 的格子，最省 AP 的几个。"""
+    """[(格子, pathdic)]：走过去还能出手（剩 ≥1 AP）、打得到 zombie 的格子，最省 AP 的几个。
+    只取决于攻击方式和距离，同一次规划里按此缓存。"""
+    melee = weapon.atktype == "melee"
+    key = (melee, weapon.reach if melee else weapon.range, zombie)
+    got = board._positions.get(key)
+    if got is not None:
+        return got
     char = board.char
     found = []
     for cell, pathdic in board.pds.items():
@@ -781,10 +814,46 @@ def attack_positions(board, weapon, zombie):
             continue
         if getattr(cell, "zombies", None) or getattr(cell, "char", None) not in (None, char):
             continue
-        if in_reach(weapon, cell, zombie.cell):
+        if board.in_reach(weapon, cell, zombie.cell):
             found.append((cell, pathdic))
     found.sort(key=lambda cp: cp[1]["ap"])
-    return found[:5]
+    got = board._positions[key] = found[:5]
+    return got
+
+
+WEAPON_STATE_ATTRS = ("condition", "durability", OWNED_ATTR)
+
+
+def weapon_kind(weapon):
+    """同一种武器：类型、名字和除状态 / 耐久以外的属性都一样（游戏里命中、暴击、攻击 AP、攻击距离只看这些）。"""
+    try:
+        extra = tuple(sorted((k, repr(v)) for k, v in vars(weapon).items() if k not in WEAPON_STATE_ATTRS))
+    except TypeError:
+        return None
+    return type(weapon), getattr(weapon, "name", None), extra
+
+
+def planner_weapons(char):
+    """回合规划要比较的武器：candidate_weapons 里去掉被同种武器全面压过的。
+    同种武器只差伤害（耐久越高伤害越高）和磨损（打中掉的状态，不超过剩余状态）：
+    另一把伤害不低、打每个部位磨损都不多，这把就不可能更好，不用逐个评估。
+    （背包很大时同种武器有十几把，全部评估一遍要好几秒）"""
+    kept = []           # [(种类, 伤害, 各部位磨损, 武器)]，顺序与背包一致（同分时和原来一样选靠前的）
+    for weapon in candidate_weapons(char):
+        try:
+            kind = weapon_kind(weapon)
+            damage = float(getattr(weapon, "damage", 0) or 0)
+            melee = weapon.atktype == "melee" and WEAR_COST > 0
+            wear = tuple(wear_loss(weapon, p) for p in PARTS) if melee else ()
+        except Exception:
+            kept.append((None, 0.0, (), weapon))
+            continue
+        if kind is not None:
+            if any(k == kind and d >= damage and all(a <= b for a, b in zip(w, wear)) for k, d, w, _ in kept):
+                continue
+            kept = [e for e in kept if not (e[0] == kind and damage >= e[1] and all(a <= b for a, b in zip(wear, e[2])))]
+        kept.append((kind, damage, wear, weapon))
+    return [e[3] for e in kept]
 
 
 def best_option(board, end_now):
@@ -794,14 +863,15 @@ def best_option(board, end_now):
     # 走过来花掉行动力，下回合我们满 AP 先手），长远收益按低权重算
     members = [m.cell for m in party(char)]
     urgent = {z for z in targets if any(zombie_attacks_at(z, c) for c in members)}
+    usable = board.usable_melee()
     best = None
-    for weapon in candidate_weapons(char):
+    for weapon in planner_weapons(char):
         ammo = ammo_for(char, weapon)
         if weapon.atktype == "ranged" and ammo is None:
             continue
         extra = noise_cost(char, weapon) + (AMMO_COST if weapon.atktype == "ranged" else 0.0)
         for zombie in targets:
-            if in_reach(weapon, char.cell, zombie.cell):
+            if board.in_reach(weapon, char.cell, zombie.cell):
                 spots = [(char.cell, None)]
             else:
                 spots = attack_positions(board, weapon, zombie)
@@ -819,7 +889,7 @@ def best_option(board, end_now):
                 g = (FUTURE_WEIGHT if zombie in urgent else FUTURE_WEIGHT_IDLE) * zombie_potential(zombie) * p_later
                 if p == "head":
                     g += CLEAR_VALUE * p_now     # p_now 是平均每下打死的概率
-                p_wear = wear_cost(char, weapon, p, p_acc)
+                p_wear = wear_cost(char, weapon, p, p_acc, usable)
                 v = g + zombie_potential(zombie) * p_now - p_wear     # 只用来先挑部位
                 if value is None or v > value:
                     part, gain, now, value, wear = p, g, p_now, v, p_wear
@@ -846,14 +916,23 @@ def best_option(board, end_now):
 def outcome_risk(board, cell, budget, zombie, part, effect):
     """打完之后回合结束的风险。打头是「打死 / 没打死」两种结局（打完知道结果，可以分别挑站位），
     按概率加权，这样「一半概率砍不死、然后 0 AP 站在它旁边挨 5 下」的风险不会被平均掉；
-    打躯干 / 腿是按比例削弱它的伤害。"""
+    打躯干 / 腿是按比例削弱它的伤害。
+    同一次规划里很多把武器的效果相同（例如都能一下砍死），按 (格子, AP, 目标, 部位, 效果) 缓存。"""
+    key = (cell, budget, zombie, part == "head", effect)
+    got = board._outcome.get(key)
+    if got is not None:
+        return got
     if part == "head":
         alive = board.end_risk(cell, budget)[0]
         if effect <= 0:
-            return alive
-        dead = board.end_risk(cell, budget, {zombie: 1.0})[0]
-        return (1 - effect) * alive + effect * dead
-    return board.end_risk(cell, budget, {zombie: effect})[0]
+            got = alive
+        else:
+            dead = board.end_risk(cell, budget, {zombie: 1.0})[0]
+            got = (1 - effect) * alive + effect * dead
+    else:
+        got = board.end_risk(cell, budget, {zombie: effect})[0]
+    board._outcome[key] = got
+    return got
 
 
 def wait_effects(char):

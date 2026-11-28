@@ -56,7 +56,8 @@ AI 线程算路径时不容易把渲染线程饿住。托管中一帧超过 0.2 
 
 编辑 `ai_takeover.py` 开头的几个常量：快捷键 `HOTKEY`、持续托管停止的 HP 比例
 `CONTINUOUS_STOP_HP_RATIO`、每回合接管前的等待时间 `CONTINUOUS_DELAY`、卡住判定时间 `STALL_TIMEOUT`、点停止后强制中止的等待 `STOP_GRACE`、
-托管时的线程切换间隔 `AI_SWITCH_INTERVAL`（0 = 不调整）、卡顿记录门槛 `HITCH_LOG`（0 = 不记录）。改完重启游戏生效。
+托管时的线程切换间隔 `AI_SWITCH_INTERVAL`（0 = 不调整）、卡顿记录门槛 `HITCH_LOG`（0 = 不记录）、
+「AI 很久没动作」的记录门槛 `SLOW_STEP_LOG`（0 = 不记录）。改完重启游戏生效。
 
 ## 安装 / 卸载
 
@@ -88,3 +89,12 @@ AI 托管 MOD 已加载
 
 如果日志文件根本没生成，说明引导代码没生效：先在本目录运行 `install.bat` 看状态，
 或执行 `install.py --status`。
+
+**AI 反应慢**：AI 行动时 5 秒没有任何动作（没打、没走、AP 没变），日志里会记一条
+`AI 已经 N 秒没有动作（任务: …），在算或在等：`，后面是 AI 线程当时的调用栈（每次启动最多 5 条），
+反馈问题时把整个 `ai_takeover.log` 发过来就能看出卡在哪。
+v1.5 之前常见的原因是队友 AI 加强 MOD 的回合规划在背包很大（几百件物品、几十把同类武器）时
+每一步要算好几秒，队友 AI 加强 v1.4 已经修好。
+
+调用栈用 `faulthandler` 读取。v1.4 及以前用 `sys._current_frames()`，拿着别的线程的栈帧时
+画面线程可能因为贴图被锁而崩溃（`pygame_Blit: Surfaces must not be locked during blit`），v1.5 已改掉。

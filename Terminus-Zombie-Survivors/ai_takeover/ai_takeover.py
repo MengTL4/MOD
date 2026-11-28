@@ -56,6 +56,11 @@ STALL_TIMEOUT = 40.0
 # 结束回合（队友、NPC、僵尸行动）超过这么多秒，把各线程调用栈写进日志（只记录，不打断）
 SLOW_TURN_DUMP = 90.0
 
+# AI 行动时这么多秒没有任何动作（没打、没走、AP 没变），把 AI 线程当时在算 / 在等什么写进日志
+# （只记录，不打断；每次启动最多记 SLOW_STEP_MAX 次）。0 = 不记录
+SLOW_STEP_LOG = 5.0
+SLOW_STEP_MAX = 5
+
 # 点了「停止」后，AI 这么多秒内还没走到能安全停下的地方，就强制中止
 STOP_GRACE = 3.0
 
@@ -197,6 +202,8 @@ class _State:
     ca = None               # actions.compaction
     last_frame = None       # 上一帧时间（卡顿诊断）
     hitches = 0
+    slow_steps = 0          # 已记录的「AI 很久没动作」次数
+    ending = False          # AI 线程正在结束回合（队友 / NPC / 僵尸行动）
     saved_interval = None   # 托管前的线程切换间隔
 
 
@@ -360,19 +367,58 @@ def describe_state(scene, char):
     return ", ".join(parts)
 
 
+_THREAD_HEADER = re.compile(r"^(?:Current thread|Thread) 0x([0-9a-fA-F]+)")
+
+
+def thread_stacks():
+    """{线程号: [调用栈各行，最近的调用在最后]}。
+    用 faulthandler 在 C 层直接读各线程的栈，不用 sys._current_frames()：那样会拿到别的线程的栈帧，
+    拿着的这段时间里那个线程从函数返回，局部变量也释放不掉。游戏画门窗时每帧都用 change_color
+    （surfarray.pixels3d）原地给共享贴图改色、紧接着画这张图；像素数组没释放，贴图就一直锁着，
+    画面线程会报「Surfaces must not be locked during blit」直接崩溃。"""
+    import faulthandler
+    import tempfile
+    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as f:
+        faulthandler.dump_traceback(f, all_threads=True)
+        f.flush()
+        f.seek(0)
+        text = f.read()
+    stacks = {}
+    lines = None
+    for line in text.splitlines():
+        m = _THREAD_HEADER.match(line)
+        if m:
+            lines = stacks.setdefault(int(m.group(1), 16), [])
+        elif lines is not None and line.strip():
+            lines.append(line.rstrip())
+    for lines in stacks.values():
+        lines.reverse()     # faulthandler 是最近的调用在前
+    return stacks
+
+
+def log_ai_stack(worker, reason, scene, char):
+    """只记 AI 线程的调用栈（AI 慢、但没卡死时用，比 dump_threads 短）。"""
+    try:
+        stack = thread_stacks().get(worker.ident)
+        text = "\n".join(stack[-14:]) if stack else "（无）"
+        log("%s\n状态: %s\nAI 线程此刻位置（最近的调用在最后）:\n%s" % (reason, describe_state(scene, char), text))
+    except Exception:
+        log_exc("记录 AI 线程位置")
+
+
 def dump_threads(reason, scene=None, char=None):
     """把所有线程的调用栈写进日志，方便排查卡死。"""
     try:
-        frames = sys._current_frames()
-        lines = ["%s，各线程调用栈：" % reason]
+        stacks = thread_stacks()
+        lines = ["%s，各线程调用栈（最近的调用在最后）：" % reason]
         if scene is not None and char is not None:
             lines.append("状态: " + describe_state(scene, char))
         for th in threading.enumerate():
-            frame = frames.get(th.ident)
-            if frame is None:
+            stack = stacks.get(th.ident)
+            if stack is None:
                 continue
             lines.append("--- 线程 %s ---" % th.name)
-            lines.append("".join(traceback.format_stack(frame)).rstrip())
+            lines.extend(stack)
         log("\n".join(lines))
     except Exception:
         log_exc("dump_threads")
@@ -438,12 +484,13 @@ def progress_signature(char):
 
 
 def watchdog(scene, char, worker):
-    """AI 行动期间 AP / 位置长时间不变 → 中止；点了停止却迟迟停不下 → 强制中止；
-    结束回合太久 → 只记录调用栈。"""
+    """AI 行动期间 AP / 位置长时间不变 → 中止（很久没动作时先记一笔在干什么）；
+    点了停止却迟迟停不下 → 强制中止；结束回合太久 → 只记录调用栈。"""
     last = progress_signature(char)
     since = time.time()
-    started = since
+    ending_since = None
     slow_dumped = False
+    slow_logged = False
     stop_since = None
     while worker.is_alive():
         time.sleep(0.2 if STATE.stop_requested else 0.5)
@@ -451,9 +498,13 @@ def watchdog(scene, char, worker):
         with STATE.guard_lock:
             armed = STATE.guard_armed and STATE.worker is worker
         if not armed:
-            if not slow_dumped and now - started > SLOW_TURN_DUMP:
-                slow_dumped = True
-                dump_threads("托管回合已持续 %.0f 秒（可能卡在结束回合）" % (now - started), scene, char)
+            # 只计结束回合本身的时间（AI 行动阶段、停止后的收尾都不算）
+            if STATE.ending:
+                ending_since = ending_since or now
+                if not slow_dumped and now - ending_since > SLOW_TURN_DUMP:
+                    slow_dumped = True
+                    dump_threads("结束回合已持续 %.0f 秒（队友 / NPC / 僵尸行动，可能卡住）" % (now - ending_since),
+                                 scene, char)
             continue
         exc = None
         if STATE.stop_requested:
@@ -465,7 +516,14 @@ def watchdog(scene, char, worker):
             sig = progress_signature(char)
             if sig != last:
                 last, since = sig, now
+                slow_logged = False
                 continue
+            if (SLOW_STEP_LOG and not slow_logged and now - since >= SLOW_STEP_LOG
+                    and STATE.slow_steps < SLOW_STEP_MAX and not STATE.stop_requested):
+                slow_logged = True
+                STATE.slow_steps += 1
+                log_ai_stack(worker, "AI 已经 %.0f 秒没有动作（任务: %s），在算或在等：" % (now - since, STATE.task or "-"),
+                             scene, char)
             if now - since < STALL_TIMEOUT:
                 continue
             exc = AIStalled
@@ -630,8 +688,10 @@ def ai_turn_worker(scene, char):
             return
         if dt.scene is not scene or not turn_mod.check_player_alive():
             return
+        STATE.ending = True
         end_turn_safely(scene, char)
     finally:
+        STATE.ending = False
         STATE.busy = False
         STATE.stop_requested = False
         saved, STATE.saved_interval = STATE.saved_interval, None
@@ -1012,9 +1072,9 @@ def note_frame(scene):
     worker = STATE.worker
     where = ""
     try:
-        frame = sys._current_frames().get(getattr(worker, "ident", None))
-        if frame is not None:
-            where = "".join(traceback.format_stack(frame, limit=6)).rstrip()
+        stack = thread_stacks().get(getattr(worker, "ident", None))
+        if stack:
+            where = "\n".join(stack[-6:])
     except Exception:
         pass
     log("托管中画面卡了 %.2f 秒（%s，任务: %s）\nAI 线程此刻位置:\n%s" % (
